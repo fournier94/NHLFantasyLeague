@@ -3,6 +3,7 @@ using NhlFantasyLeague.api.Models;
 using NhlFantasyLeague.api.Data;
 using System.Net.Http;
 using NhlFantasyLeague.api.Models.NHL;
+using NhlFantasyLeague.api.Services.Logging;
 
 namespace NhlFantasyLeague.api.Services.NHL
 {
@@ -12,17 +13,20 @@ namespace NhlFantasyLeague.api.Services.NHL
         private readonly AppDbContext _dbContext;
         private readonly NhlStatsService _nhlStatsService;
         private readonly NhlTeamService _nhlTeamService;
+        private readonly SystemEventLogService _log;
 
         public NhlPlayerService(
             HttpClient httpClient,
             AppDbContext dbContext,
             NhlStatsService nhlStatsService,
-            NhlTeamService nhlTeamService)
+            NhlTeamService nhlTeamService,
+            SystemEventLogService log)
         {
             _httpClient = httpClient;
             _dbContext = dbContext;
             _nhlStatsService = nhlStatsService;
             _nhlTeamService = nhlTeamService;
+            _log = log;
         }
 
         public async Task<NhlPlayerResponse?> GetPlayerAsync(int nhlPlayerId)
@@ -141,17 +145,95 @@ namespace NhlFantasyLeague.api.Services.NHL
                 await _dbContext.SaveChangesAsync();
             }
 
-            await _nhlStatsService.SyncCareerStatsFromLandingAsync(
-                player,
-                response);
+            // -----------------------------------------------------------------
+            // Career stats and season stats are best-effort.
+            //
+            // The landing page is normally well-formed, but two classes
+            // of malformed payload exist in practice:
+            //
+            //   1. Duplicate seasonTotals on (Season, GameTypeId,
+            //      Sequence). Handled upstream by
+            //      NhlStatsService.DedupeSeasonTotals; that fix prevents
+            //      the throw entirely for the known shapes (relocated
+            //      franchises, mid-season trades).
+            //
+            //   2. Any other constraint violation we have not seen yet:
+            //      a PlayerContract collision, a foreign key added in a
+            //      future migration, a Postgres-side check constraint.
+            //
+            // Before this guard, either class propagated a
+            // DbUpdateException out of SavePlayerAsync, which surfaced
+            // as a 500 on the single-player refresh endpoint and, worse,
+            // as a silent warning-and-skip on every scheduled job that
+            // calls this method (career stats refresh, weekly deep
+            // refresh, non-NHL landing refresh). The player's identity
+            // fields and biography were already committed by the
+            // SaveChangesAsync above, so the only degraded piece was the
+            // career archive.
+            //
+            // The catch below logs the failure (surfacing it on the
+            // admin page via SystemEventLogs), resets the change tracker
+            // so the failed entities do not poison the rest of the
+            // request scope, and returns the player. The next daily
+            // refresh retries the career-stats sync automatically.
+            // -----------------------------------------------------------------
+            try
+            {
+                await _nhlStatsService.SyncCareerStatsFromLandingAsync(
+                    player,
+                    response);
 
-            await _dbContext.SaveChangesAsync();
+                await _dbContext.SaveChangesAsync();
 
-            await _nhlStatsService.UpsertFantasySeasonStatAsync(
-                player,
-                response);
+                await _nhlStatsService.UpsertFantasySeasonStatAsync(
+                    player,
+                    response);
+            }
+            catch (DbUpdateException ex)
+            {
+                // Discard every pending entity from the failed save so the
+                // scoped DbContext is clean for the remainder of the request.
+                _dbContext.ChangeTracker.Clear();
+
+                await RecordLandingSaveFailureAsync(
+                    player.NhlPlayerId,
+                    ex);
+            }
 
             return player;
+        }
+
+        /// <summary>
+        /// Records a landing-page save failure into SystemEventLogs so it
+        /// shows up on the admin page. Never throws: a logging failure
+        /// must not turn a partially successful refresh into a 500.
+        /// </summary>
+        private async Task RecordLandingSaveFailureAsync(
+            int nhlPlayerId,
+            DbUpdateException ex)
+        {
+            try
+            {
+                var details =
+                    ex.InnerException is not null
+                        ? $"{ex.GetType().Name}: {ex.Message}\n\n" +
+                          $"Inner: {ex.InnerException.GetType().Name}: " +
+                          ex.InnerException.Message
+                        : $"{ex.GetType().Name}: {ex.Message}";
+
+                await _log.RecordAsync(
+                    source: "NhlPlayerService",
+                    category: "LandingSaveFailed",
+                    severity: "Error",
+                    message:
+                        $"Career/season stats save failed for " +
+                        $"NhlPlayerId {nhlPlayerId}.",
+                    details: details);
+            }
+            catch
+            {
+                // Never let logging failure cascade.
+            }
         }
 
         // RefreshPlayerWithoutSeasonStatAsync was removed: with the

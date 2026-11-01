@@ -276,6 +276,77 @@ namespace NhlFantasyLeague.api.Services.NHL
             await _dbContext.SaveChangesAsync();
         }
 
+        /// <summary>
+        /// De-duplicates an incoming list of SeasonTotal rows on the
+        /// (Season, GameTypeId, Sequence) key triple, keeping the row
+        /// with the highest GamesPlayed and, as a tie-break, the row
+        /// whose LeagueAbbrev is "NHL".
+        ///
+        /// WHY THIS EXISTS
+        ///
+        /// The NHL landing endpoint occasionally returns the same
+        /// (Season, GameTypeId, Sequence) key twice in one
+        /// seasonTotals array. The two canonical cases:
+        ///
+        ///   1. A relocated franchise. Karel Vejmelka's 2024-25
+        ///      season is returned once with TeamName="Arizona
+        ///      Coyotes" and once with TeamName="Utah Mammoth",
+        ///      both with Sequence=0, because the NHL's archive
+        ///      still treats the Coyotes and the Mammoth as
+        ///      separate teams within the same season row.
+        ///
+        ///   2. A mid-season trade. The same season is returned
+        ///      once per team, sometimes with the same Sequence
+        ///      value rather than the expected 0/1 pair.
+        ///
+        /// Either shape produces two PlayerCareerStat rows with the
+        /// same (PlayerId, Season, GameTypeId, Sequence) triple, and
+        /// the unique index IX_PlayerCareerStats_PlayerId_Season_
+        /// GameTypeId_Sequence rejects the second insert, throwing
+        /// DbUpdateException out of SaveChangesAsync. That surfaces
+        /// as a 500 on the single-player refresh endpoint, and as a
+        /// silent warning-and-skip inside every background sync job
+        /// (career stats refresh, weekly deep refresh, non-NHL
+        /// landing refresh).
+        ///
+        /// The dedupe rule is deterministic and idempotent:
+        ///   - highest GamesPlayed wins;
+        ///   - on tie, NHL rows win over non-NHL rows;
+        ///   - on further tie, the first row in API order wins.
+        ///
+        /// This preserves the aggregate counting stats for the
+        /// player's actual NHL season while discarding the
+        /// archive's stale duplicate. A full season-total
+        /// recompute from PlayerGameLog (UpdatePlayerSeasonStatsAsync)
+        /// then re-derives the authoritative totals for the
+        /// current season, so nothing meaningful is lost.
+        /// </summary>
+        private static List<NhlSeasonTotal> DedupeSeasonTotals(
+            List<NhlSeasonTotal> rows)
+        {
+            if (rows == null || rows.Count <= 1)
+            {
+                return rows ?? new List<NhlSeasonTotal>();
+            }
+
+            return rows
+                .GroupBy(r => new
+                {
+                    r.Season,
+                    r.GameTypeId,
+                    r.Sequence,
+                })
+                .Select(g => g
+                    .OrderByDescending(r => r.GamesPlayed)
+                    .ThenByDescending(r =>
+                        string.Equals(
+                            r.LeagueAbbrev,
+                            "NHL",
+                            StringComparison.OrdinalIgnoreCase))
+                    .First())
+                .ToList();
+        }
+
         public async Task<List<PlayerCareerStat>> SyncPlayerCareerStatsAsync(int nhlPlayerId)
         {
             var player = await _dbContext.Players
@@ -299,11 +370,17 @@ namespace NhlFantasyLeague.api.Services.NHL
                 .ToDictionaryAsync(
                     s => (s.Season, s.GameTypeId, s.Sequence));
 
-            var apiKeys = nhlPlayer.SeasonTotals
+            // De-dupe BEFORE computing the API key set, so the
+            // apiKeys set also reflects the deduped rows. Otherwise
+            // the prune step below would consider the discarded
+            // duplicate "present in the API" and never clean it up.
+            var dedupedTotals = DedupeSeasonTotals(nhlPlayer.SeasonTotals);
+
+            var apiKeys = dedupedTotals
                 .Select(s => (s.Season, s.GameTypeId, s.Sequence))
                 .ToHashSet();
 
-            foreach (var stats in nhlPlayer.SeasonTotals)
+            foreach (var stats in dedupedTotals)
             {
                 var key = (
                     stats.Season,
@@ -416,11 +493,16 @@ namespace NhlFantasyLeague.api.Services.NHL
                 .ToDictionaryAsync(
                     s => (s.Season, s.GameTypeId, s.Sequence));
 
-            var apiKeys = nhlPlayer.SeasonTotals
+            // De-dupe BEFORE computing the API key set, so the
+            // apiKeys set also reflects the deduped rows. Same
+            // reasoning as in SyncPlayerCareerStatsAsync.
+            var dedupedTotals = DedupeSeasonTotals(nhlPlayer.SeasonTotals);
+
+            var apiKeys = dedupedTotals
                 .Select(s => (s.Season, s.GameTypeId, s.Sequence))
                 .ToHashSet();
 
-            foreach (var stats in nhlPlayer.SeasonTotals)
+            foreach (var stats in dedupedTotals)
             {
                 var key = (
                     stats.Season,
