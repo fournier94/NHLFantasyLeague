@@ -13,6 +13,24 @@ namespace NhlFantasyLeague.api.Services
         [JsonPropertyName("currentTeamId")]
         public int? CurrentTeamId { get; set; }
 
+        /// <summary>
+        /// Three-letter abbreviation of the player's current NHL team,
+        /// as returned by the landing endpoint (e.g. "UTA", "EDM").
+        ///
+        /// This field is the ONLY stable identifier that survives
+        /// across the two NHL id spaces:
+        ///   - /stats/rest/en/team returns team "id" (used as
+        ///     NhlTeams.NhlTeamId in this app),
+        ///   - /v1/player/{id}/landing returns currentTeamId.
+        ///
+        /// For every team except the relocated franchises, those two
+        /// ids are identical. For Utah they are not: the stats-api
+        /// id is 59, the web-api id is 68. Using the abbreviation to
+        /// resolve the team avoids that divergence entirely.
+        /// </summary>
+        [JsonPropertyName("currentTeamAbbrev")]
+        public string? CurrentTeamAbbrev { get; set; }
+
         [JsonPropertyName("firstName")]
         public NhlLocalizedName FirstName { get; set; } = new();
 

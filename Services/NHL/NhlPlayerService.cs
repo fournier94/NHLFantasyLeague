@@ -44,6 +44,81 @@ namespace NhlFantasyLeague.api.Services.NHL
             return await _httpClient.GetStringAsync(url);
         }
 
+        /// <summary>
+        /// Resolves a team reference from the NHL landing endpoint to a
+        /// valid NhlTeams.NhlTeamId, so the caller can safely write it
+        /// into Player.NhlTeamId without hitting an FK violation.
+        ///
+        /// WHY THIS EXISTS
+        ///
+        /// The NHL exposes two distinct team id spaces:
+        ///
+        ///   - /stats/rest/en/team returns team "id" (used as
+        ///     NhlTeams.NhlTeamId in this app; sourced from
+        ///     NhlTeamService.SyncTeamsAsync).
+        ///
+        ///   - /v1/player/{id}/landing returns "currentTeamId"
+        ///     (a web-api id).
+        ///
+        /// For 31 of 32 teams those two ids are identical. For Utah
+        /// they are not: the stats-api id is 59, the web-api id is 68,
+        /// because the Utah Mammoth is a relocated franchise and the
+        /// two NHL subsystems assigned it different numbers. Writing
+        /// 68 into Player.NhlTeamId fails the FK to NhlTeams, which
+        /// used to surface as a 500 on the single-player refresh
+        /// endpoint.
+        ///
+        /// The fix is to resolve the landing-page team through the
+        /// abbreviation, which is the same string in both id spaces.
+        /// If the abbreviation is missing (retired players, edge
+        /// cases), we fall back to the id if it exists, and finally
+        /// to the player's current team so nothing gets clobbered.
+        ///
+        /// For non-Utah teams this returns the value that was passed
+        /// in, so UpdatePlayerNhlTeam sees no change and does not
+        /// write. Behaviour on the other 31 teams is unchanged.
+        /// </summary>
+        private async Task<int?> ResolveCanonicalNhlTeamIdAsync(
+            int? currentTeamId,
+            string? currentTeamAbbrev,
+            int? fallbackNhlTeamId)
+        {
+            // Pass 1: abbreviation lookup. This is the primary
+            // resolver because abbreviation is stable across both
+            // NHL id spaces.
+            if (!string.IsNullOrWhiteSpace(currentTeamAbbrev))
+            {
+                var teamIdByAbbrev = await _dbContext.NhlTeams
+                    .AsNoTracking()
+                    .Where(t => t.Abbreviation == currentTeamAbbrev)
+                    .Select(t => (int?)t.NhlTeamId)
+                    .FirstOrDefaultAsync();
+
+                if (teamIdByAbbrev.HasValue)
+                {
+                    return teamIdByAbbrev;
+                }
+            }
+
+            // Pass 2: direct id lookup. Handles the case where the
+            // landing-page currentTeamId already matches a row.
+            if (currentTeamId.HasValue)
+            {
+                var exists = await _dbContext.NhlTeams
+                    .AsNoTracking()
+                    .AnyAsync(t => t.NhlTeamId == currentTeamId.Value);
+
+                if (exists)
+                {
+                    return currentTeamId.Value;
+                }
+            }
+
+            // Pass 3: preserve the player's current team. Nothing
+            // gets overwritten with an unvalidated value.
+            return fallbackNhlTeamId;
+        }
+
         public async Task<Player?> GetPlayerAsModelAsync(int nhlPlayerId)
         {
             var response = await GetPlayerAsync(nhlPlayerId);
@@ -86,6 +161,16 @@ namespace NhlFantasyLeague.api.Services.NHL
                 return null;
             }
 
+            // Resolve the landing-page team to a canonical
+            // NhlTeams.NhlTeamId. See ResolveCanonicalNhlTeamIdAsync
+            // for the full rationale. For every non-Utah team this
+            // returns response.CurrentTeamId unchanged; for Utah it
+            // maps 68 to 59.
+            var canonicalNhlTeamId = await ResolveCanonicalNhlTeamIdAsync(
+                response.CurrentTeamId,
+                response.CurrentTeamAbbrev,
+                fallbackNhlTeamId: existingPlayer?.NhlTeamId);
+
             Player player;
 
             if (existingPlayer == null)
@@ -96,7 +181,7 @@ namespace NhlFantasyLeague.api.Services.NHL
                     FirstName = response.FirstName.Default,
                     LastName = response.LastName.Default,
                     Position = response.Position ?? string.Empty,
-                    NhlTeamId = response.CurrentTeamId,
+                    NhlTeamId = canonicalNhlTeamId,
                     BirthDate = response.BirthDate.HasValue
                         ? DateOnly.FromDateTime(
                             response.BirthDate.Value)
@@ -127,7 +212,7 @@ namespace NhlFantasyLeague.api.Services.NHL
 
                 UpdatePlayerNhlTeam(
                     player,
-                    response.CurrentTeamId);
+                    canonicalNhlTeamId);
 
                 player.BirthDate =
                     response.BirthDate.HasValue
@@ -487,9 +572,14 @@ namespace NhlFantasyLeague.api.Services.NHL
             player.LastName = nhlPlayer.LastName.Default;
             player.Position = nhlPlayer.Position ?? string.Empty;
 
+            var canonicalNhlTeamId = await ResolveCanonicalNhlTeamIdAsync(
+                nhlPlayer.CurrentTeamId,
+                nhlPlayer.CurrentTeamAbbrev,
+                fallbackNhlTeamId: player.NhlTeamId);
+
             UpdatePlayerNhlTeam(
                 player,
-                nhlPlayer.CurrentTeamId);
+                canonicalNhlTeamId);
 
             player.BirthDate = nhlPlayer.BirthDate.HasValue
                 ? DateOnly.FromDateTime(nhlPlayer.BirthDate.Value)
@@ -587,9 +677,14 @@ namespace NhlFantasyLeague.api.Services.NHL
                     player.LastName = nhlPlayer.LastName.Default;
                     player.Position = nhlPlayer.Position ?? string.Empty;
 
+                    var canonicalNhlTeamId = await ResolveCanonicalNhlTeamIdAsync(
+                        nhlPlayer.CurrentTeamId,
+                        nhlPlayer.CurrentTeamAbbrev,
+                        fallbackNhlTeamId: player.NhlTeamId);
+
                     UpdatePlayerNhlTeam(
                         player,
-                        nhlPlayer.CurrentTeamId);
+                        canonicalNhlTeamId);
 
                     player.BirthDate = nhlPlayer.BirthDate.HasValue
                         ? DateOnly.FromDateTime(
