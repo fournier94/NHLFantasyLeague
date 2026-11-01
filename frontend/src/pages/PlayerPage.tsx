@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
     getPlayerDetail,
     type CareerRow,
+    type CurrentSeasonStats,
     type GameLogRow,
     type Month,
     type PlayerDetail,
@@ -490,7 +491,10 @@ function withCurrentTeamName(
     );
 }
 
-function combineNhlSeasonRows(rows: CareerRow[]): CareerRow[] {
+function combineNhlSeasonRows(
+    rows: CareerRow[],
+    currentSeasonStats?: CurrentSeasonStats | null,
+): CareerRow[] {
     const result: CareerRow[] = [];
 
     const nhlFullNames: Map<number, string[]> = new Map();
@@ -616,6 +620,31 @@ function combineNhlSeasonRows(rows: CareerRow[]): CareerRow[] {
             averageTimeOnIce: mergedAtoi,
         };
     });
+
+    // THE FIX: Use the exact same logic as the blue strip.
+    // The NHL API's seasonTotals are unreliable for the current season 
+    // (they double-count or drop games when a player is traded). 
+    // Player.currentSeasonStats is calculated mathematically from the 
+    // game logs, so we force the current season row to use these numbers.
+    if (currentSeasonStats) {
+        for (const row of result) {
+            if (
+                row.season === CURRENT_SEASON_CODE &&
+                row.gameTypeId === 2 &&
+                row.leagueAbbreviation.toUpperCase() === 'NHL'
+            ) {
+                row.gamesPlayed = currentSeasonStats.gamesPlayed;
+                row.goals = currentSeasonStats.goals;
+                row.assists = currentSeasonStats.assists;
+                row.points = currentSeasonStats.points;
+                row.hatTricks = currentSeasonStats.hatTricks;
+                row.wins = currentSeasonStats.wins;
+                row.losses = currentSeasonStats.losses;
+                row.overtimeLosses = currentSeasonStats.overtimeLosses;
+                row.shutouts = currentSeasonStats.shutouts;
+            }
+        }
+    }
 
     return result;
 }
@@ -2506,6 +2535,7 @@ export default function PlayerPage() {
                                             ),
                                             player.nhlTeamAbbreviation,
                                         ),
+                                        player.currentSeasonStats,
                                     )}
                                     draftBoundarySeason={draftBoundarySeason}
                                     showFantasyPoints
@@ -2521,17 +2551,18 @@ export default function PlayerPage() {
                                     }
                                 />
                             ) : (
-                                <SkaterCareerTable
-                                    rows={combineNhlSeasonRows(
-                                        withCurrentTeamName(
-                                            careerRowsForDisplay(
-                                                regularSeasonRows,
-                                                true,
-                                                true,
+                                    <SkaterCareerTable
+                                        rows={combineNhlSeasonRows(
+                                            withCurrentTeamName(
+                                                careerRowsForDisplay(
+                                                    regularSeasonRows,
+                                                    true,
+                                                    true,
+                                                ),
+                                                player.nhlTeamAbbreviation,
                                             ),
-                                            player.nhlTeamAbbreviation,
-                                        ),
-                                    )}
+                                            player.currentSeasonStats,
+                                        )}
                                     draftBoundarySeason={draftBoundarySeason}
                                     showFantasyPoints
                                     showVor
