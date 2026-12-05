@@ -157,5 +157,29 @@ namespace NhlFantasyLeague.api.Controllers.NHL
 
             return Ok(result);
         }
+
+        /// <summary>
+        /// One-shot backfill for the 2026-27 rule change: goalie goals
+        /// are now worth 5 FP (was 1). Rewrites PlayerGameLog.FantasyPoints
+        /// for every goalie game in the season from the row's own raw
+        /// stats, then re-sums PlayerSeasonStat.FantasyPoints for the
+        /// affected players, then rebuilds every FantasyTeamSeason
+        /// aggregate via the standard recompute.
+        ///
+        /// Idempotent. Safe to run twice. Never touches the NHL API.
+        /// After this fix has landed in the live and manual paths, this
+        /// endpoint only exists to repair rows written before the fix
+        /// shipped.
+        /// </summary>
+        [HttpPost("season/{season}/backfill-goalie-goal-fp")]
+        public async Task<IActionResult> BackfillGoalieGoalFantasyPoints(
+            int season,
+            CancellationToken ct = default)
+        {
+            var result = await _nhlGameLogService
+                .BackfillGoalieGoalFantasyPointsAsync(season, ct);
+
+            return Ok(result);
+        }
     }
 }

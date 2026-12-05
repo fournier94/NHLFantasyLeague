@@ -231,10 +231,20 @@ namespace NhlFantasyLeague.api.Services.NHL
                 }
 
                 int points = isGoalie
-                     ? game.Goals + game.Assists
-                     : game.Points;
+      ? game.Goals + game.Assists
+      : game.Points;
 
-                int fantasyPoints = points;
+                // League rule: a goalie goal is worth 5 FP (was 1).
+                // The 1-per-assist rule is preserved.
+                int fantasyPoints;
+                if (isGoalie)
+                {
+                    fantasyPoints = (game.Goals * 5) + game.Assists;
+                }
+                else
+                {
+                    fantasyPoints = points;
+                }
 
                 if (hatTrick)
                 {
@@ -339,7 +349,18 @@ namespace NhlFantasyLeague.api.Services.NHL
 
                     var guardedPlusMinus = game.PlusMinus;
 
-                    var guardedFantasyPoints = guardedPoints;
+                    // League rule: a goalie goal is worth 5 FP (was 1).
+                    // The 1-per-assist rule is preserved.
+                    int guardedFantasyPoints;
+                    if (isGoalie)
+                    {
+                        guardedFantasyPoints =
+                            (guardedGoals * 5) + guardedAssists;
+                    }
+                    else
+                    {
+                        guardedFantasyPoints = guardedPoints;
+                    }
 
                     if (guardedHatTrick) guardedFantasyPoints += 3;
                     if (guardedGoalieWin) guardedFantasyPoints += 2;
@@ -1483,6 +1504,133 @@ namespace NhlFantasyLeague.api.Services.NHL
                 // Never let logging failure cascade into the recompute.
             }
         }
+
+        /// <summary>
+        /// One-shot backfill for the 2026-27 rule change: goalie goals
+        /// are now worth 5 FP (was 1). Rewrites FantasyPoints on every
+        /// goalie game log in the season from the row's own raw stats
+        /// (Goals, Assists, GoalieWin, GoalieOvertimeLoss, Shutout), so
+        /// the fix is idempotent and safe to re-run. Then re-sums
+        /// PlayerSeasonStat.FantasyPoints for the affected players,
+        /// then rebuilds the season's FantasyTeamSeason aggregates via
+        /// the standard recompute.
+        ///
+        /// Idempotent. Does NOT touch the NHL API. Uses the flags
+        /// already on each row so any win / OTL / shutout that a
+        /// reconciliation had corrected is preserved.
+        ///
+        /// Existing rows written with the OLD formula end up here at
+        /// (Goals * 5) + Assists + bonuses instead of Goals + Assists
+        /// + bonuses. That is a delta of 4 * Goals per goalie game,
+        /// exactly the intended change.
+        /// </summary>
+        public async Task<GoalieGoalBackfillResult> BackfillGoalieGoalFantasyPointsAsync(
+            int seasonCode,
+            CancellationToken ct = default)
+        {
+            var result = new GoalieGoalBackfillResult
+            {
+                SeasonCode = seasonCode
+            };
+
+            var season = await _dbContext.Seasons
+                .AsNoTracking()
+                .FirstOrDefaultAsync(
+                    s => s.NhlSeasonCode == seasonCode,
+                    ct);
+
+            if (season == null)
+            {
+                result.Errors.Add(
+                    $"Season {seasonCode} does not exist in the database.");
+
+                return result;
+            }
+
+            var goalieLogs = await _dbContext.PlayerGameLogs
+                .Include(g => g.Player)
+                .Where(g =>
+                    g.SeasonId == season.Id &&
+                    g.Player.Position != null &&
+                    g.Player.Position.ToUpper() == "G")
+                .ToListAsync(ct);
+
+            result.GoalieGameLogsScanned = goalieLogs.Count;
+
+            var affectedPlayerIds = new HashSet<int>();
+
+            foreach (var log in goalieLogs)
+            {
+                var newFp =
+                    (log.Goals * 5) +
+                    log.Assists +
+                    (log.GoalieWin ? 2 : 0) +
+                    (log.GoalieOvertimeLoss ? 1 : 0) +
+                    (log.Shutout ? 3 : 0);
+
+                if (log.FantasyPoints != newFp)
+                {
+                    log.FantasyPoints = newFp;
+                    result.GameLogsUpdated++;
+                    affectedPlayerIds.Add(log.PlayerId);
+                }
+            }
+
+            if (result.GameLogsUpdated > 0)
+            {
+                await _dbContext.SaveChangesAsync(ct);
+            }
+
+            foreach (var playerId in affectedPlayerIds)
+            {
+                var stat = await _dbContext.PlayerSeasonStats
+                    .FirstOrDefaultAsync(
+                        s => s.PlayerId == playerId &&
+                             s.SeasonId == season.Id,
+                        ct);
+
+                if (stat == null)
+                {
+                    continue;
+                }
+
+                var totalFp = await _dbContext.PlayerGameLogs
+                    .Where(g =>
+                        g.PlayerId == playerId &&
+                        g.SeasonId == season.Id)
+                    .SumAsync(g => g.FantasyPoints, ct);
+
+                if (stat.FantasyPoints != totalFp)
+                {
+                    stat.FantasyPoints = totalFp;
+                    result.SeasonStatsUpdated++;
+                }
+            }
+
+            if (result.SeasonStatsUpdated > 0)
+            {
+                await _dbContext.SaveChangesAsync(ct);
+            }
+
+            if (affectedPlayerIds.Count > 0)
+            {
+                try
+                {
+                    result.TeamTotals =
+                        await RecomputeTeamSeasonTotalsAsync(
+                            seasonCode,
+                            ct);
+                }
+                catch (Exception ex)
+                {
+                    result.Errors.Add(
+                        $"Team totals recompute failed: " +
+                        $"{ex.GetType().Name}: {ex.Message}");
+                }
+            }
+
+            return result;
+        }
     }
 
     /// <summary>
@@ -1573,5 +1721,30 @@ namespace NhlFantasyLeague.api.Services.NHL
         /// could produce anything.
         /// </summary>
         public RecomputeTeamTotalsResult? TeamTotals { get; set; }
+    }
+
+    /// <summary>
+    /// Summary of the one-shot goalie-goal FP backfill run.
+    /// </summary>
+    public class GoalieGoalBackfillResult
+    {
+        public int SeasonCode { get; set; }
+
+        /// <summary>How many goalie game logs were scanned in the season.</summary>
+        public int GoalieGameLogsScanned { get; set; }
+
+        /// <summary>How many rows had their FantasyPoints rewritten.</summary>
+        public int GameLogsUpdated { get; set; }
+
+        /// <summary>How many PlayerSeasonStat rows had FantasyPoints resynced.</summary>
+        public int SeasonStatsUpdated { get; set; }
+
+        /// <summary>
+        /// Result of the season-wide team totals recompute. Null when
+        /// no goalie log changed, or the recompute failed hard.
+        /// </summary>
+        public RecomputeTeamTotalsResult? TeamTotals { get; set; }
+
+        public List<string> Errors { get; set; } = new();
     }
 }

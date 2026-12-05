@@ -1482,7 +1482,9 @@ PersistFinalGamesResult result)
 
             var points = stats.Goals + stats.Assists;
 
-            var newFP = points;
+            // League rule: a goalie goal is worth 5 FP (was 1).
+            // The 1-per-assist rule is preserved.
+            var newFP = (stats.Goals * 5) + stats.Assists;
             if (isWin) newFP += 2;
             if (isOTLoss) newFP += 1;
             if (isShutout) newFP += 3;
@@ -1515,7 +1517,9 @@ PersistFinalGamesResult result)
                 var guardedAssists = Math.Max(existing.Assists, stats.Assists);
                 var guardedPoints = guardedGoals + guardedAssists;
 
-                var guardedFP = guardedPoints;
+                // League rule: a goalie goal is worth 5 FP (was 1).
+                // The 1-per-assist rule is preserved.
+                var guardedFP = (guardedGoals * 5) + guardedAssists;
                 if (isWin) guardedFP += 2;
                 if (isOTLoss) guardedFP += 1;
                 if (isShutout) guardedFP += 3;
@@ -1574,20 +1578,21 @@ PersistFinalGamesResult result)
                 existing.FantasyPoints = guardedFP;
 
                 ApplyStatDeltas(
-                    player.Id,
-                    gamesPlayed: 0,
-                    goals: deltaG, assists: deltaA, points: deltaP,
-                    plusMinus: 0, penaltyMinutes: 0, shots: 0,
-                    hatTricks: 0,
-                    wins: deltaW,
-                    losses: deltaL,
-                    overtimeLosses: deltaOTL,
-                    shutouts: deltaSO,
-                    saves: deltaSV,
-                    shotsAgainst: deltaSA,
-                    goalsAgainst: deltaGA,
-                    seasonId: seasonId,
-                    seasonStatByPlayerId: seasonStatByPlayerId);
+      player.Id,
+      gamesPlayed: 0,
+      goals: deltaG, assists: deltaA, points: deltaP,
+      plusMinus: 0, penaltyMinutes: 0, shots: 0,
+      hatTricks: 0,
+      wins: deltaW,
+      losses: deltaL,
+      overtimeLosses: deltaOTL,
+      shutouts: deltaSO,
+      saves: deltaSV,
+      shotsAgainst: deltaSA,
+      goalsAgainst: deltaGA,
+      seasonId: seasonId,
+      seasonStatByPlayerId: seasonStatByPlayerId,
+      extraFantasyPoints: 4 * deltaG);
 
                 CreditTeam(
                     player.Id,
@@ -1648,22 +1653,23 @@ PersistFinalGamesResult result)
                 // correct. The season strip would then show G=0,
                 // A=0, PTS=1 — impossible for a real player line.
                 ApplyStatDeltas(
-                    player.Id,
-                    gamesPlayed: 1,
-                    goals: stats.Goals,
-                    assists: stats.Assists,
-                    points: points,
-                    plusMinus: 0, penaltyMinutes: 0, shots: 0,
-                    hatTricks: 0,
-                    wins: isWin ? 1 : 0,
-                    losses: isLoss ? 1 : 0,
-                    overtimeLosses: isOTLoss ? 1 : 0,
-                    shutouts: isShutout ? 1 : 0,
-                    saves: stats.Saves,
-                    shotsAgainst: stats.ShotsAgainst,
-                    goalsAgainst: stats.GoalsAgainst,
-                    seasonId: seasonId,
-                    seasonStatByPlayerId: seasonStatByPlayerId);
+                   player.Id,
+                   gamesPlayed: 1,
+                   goals: stats.Goals,
+                   assists: stats.Assists,
+                   points: points,
+                   plusMinus: 0, penaltyMinutes: 0, shots: 0,
+                   hatTricks: 0,
+                   wins: isWin ? 1 : 0,
+                   losses: isLoss ? 1 : 0,
+                   overtimeLosses: isOTLoss ? 1 : 0,
+                   shutouts: isShutout ? 1 : 0,
+                   saves: stats.Saves,
+                   shotsAgainst: stats.ShotsAgainst,
+                   goalsAgainst: stats.GoalsAgainst,
+                   seasonId: seasonId,
+                   seasonStatByPlayerId: seasonStatByPlayerId,
+                   extraFantasyPoints: 4 * stats.Goals);
 
                 CreditTeam(
                     player.Id,
@@ -1681,21 +1687,29 @@ PersistFinalGamesResult result)
         }
 
         private static void ApplyStatDeltas(
-            int playerId,
-            int gamesPlayed,
-            int goals, int assists, int points,
-            int plusMinus, int penaltyMinutes, int shots, int hatTricks,
-            int wins, int losses, int overtimeLosses, int shutouts,
-            int saves, int shotsAgainst, int goalsAgainst,
-            int seasonId,
-            Dictionary<int, PlayerSeasonStat> seasonStatByPlayerId)
+      int playerId,
+      int gamesPlayed,
+      int goals, int assists, int points,
+      int plusMinus, int penaltyMinutes, int shots, int hatTricks,
+      int wins, int losses, int overtimeLosses, int shutouts,
+      int saves, int shotsAgainst, int goalsAgainst,
+      int seasonId,
+      Dictionary<int, PlayerSeasonStat> seasonStatByPlayerId,
+      int extraFantasyPoints = 0)
         {
+            // extraFantasyPoints is the league-rule adjustment for
+            // goalie goals (each goalie goal is worth 5 FP instead of
+            // the 1 FP that "points" already carries). ProcessGoalie
+            // passes 4 * <number of goalie goals in this delta>, which
+            // bumps each goal from 1 to 5 without changing the 1-per-
+            // assist rule. Skater callers leave the default 0.
             var fpDelta =
                 points +
                 (hatTricks * 3) +
                 (wins * 2) +
                 overtimeLosses +
-                (shutouts * 3);
+                (shutouts * 3) +
+                extraFantasyPoints;
 
             if (!seasonStatByPlayerId.TryGetValue(playerId, out var stat))
             {
