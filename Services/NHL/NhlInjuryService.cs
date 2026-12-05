@@ -17,8 +17,37 @@ namespace NhlFantasyLeague.api.Services.NHL
         private readonly ExternalSourceHealthService _health;
         private readonly InjuryPayloadMissTracker _injuryMissTracker;
 
-        private const string EspnInjuriesUrl =
-            "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/injuries";
+        /// <summary>
+        /// ESPN injuries API endpoints, tried in order on every refresh.
+        ///
+        /// The `.web.` subdomain is tried first because the primary
+        /// endpoint was blocked at the Akamai edge for this app's VPS
+        /// IP range starting in late 2026 (HTTP 403, `server:
+        /// AkamaiGHost`, regardless of User-Agent or Referer). The
+        /// `.web.` variant is served from a different Akamai edge
+        /// configuration and remains reachable from the same IP.
+        ///
+        /// The original URL is kept as a fallback for two reasons:
+        ///   1. If `.web.` ever goes away, the original may work again
+        ///      (Akamai blocks are not permanent).
+        ///   2. If Akamai lifts the IP-range block on the primary,
+        ///      we want to prefer the documented endpoint again.
+        ///
+        /// Both are tried on every refresh. First success wins. If both
+        /// fail, the failure is recorded against the EspnInjuries source
+        /// and no Player rows are touched, so injury data is preserved.
+        ///
+        /// This is intentionally not config-driven: the two URLs are
+        /// internal app knowledge, not deployment-specific settings, and
+        /// putting them in appsettings.json would risk a mismatch
+        /// between the Docker build and the running container. If ESPN
+        /// ever adds a third endpoint worth trying, add it here.
+        /// </summary>
+        private static readonly string[] EspnInjuriesUrls =
+        {
+            "https://site.web.api.espn.com/apis/site/v2/sports/hockey/nhl/injuries",
+            "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/injuries",
+        };
 
         private const double AutoAcceptLast = 0.97;
         private const double AutoAcceptFirst = 0.92;
@@ -61,32 +90,75 @@ namespace NhlFantasyLeague.api.Services.NHL
             var now = DateTime.UtcNow;
 
             // --- Fetch ----------------------------------------------------
-            NhlInjuryResponse? payload;
+            //
+            // Try each endpoint in EspnInjuriesUrls in order. First
+            // success wins. Both are tried on every refresh, so a
+            // transient failure on the primary does not prevent the
+            // fallback from serving the same refresh cycle.
+            //
+            // Only HTTP / deserialization failures trigger the fallback.
+            // A successful 200 with an empty or truncated body is NOT
+            // retried here: both endpoints would return the same bad
+            // payload (it is an upstream data issue, not an IP block),
+            // and the existing guards below already refuse to apply it.
+            NhlInjuryResponse? payload = null;
+            var fetchErrors = new List<string>();
 
-            try
+            for (var i = 0; i < EspnInjuriesUrls.Length; i++)
             {
-                payload = await _httpClient.GetFromJsonAsync<NhlInjuryResponse>(
-                    EspnInjuriesUrl, ct);
+                var url = EspnInjuriesUrls[i];
+
+                try
+                {
+                    payload = await _httpClient.GetFromJsonAsync<NhlInjuryResponse>(
+                        url, ct);
+
+                    if (payload != null)
+                    {
+                        if (i > 0)
+                        {
+                            _logger.LogInformation(
+                                "ESPN injuries: primary endpoint failed, " +
+                                "recovered via fallback endpoint {Url}.",
+                                url);
+                        }
+
+                        break;
+                    }
+
+                    fetchErrors.Add($"{url}: returned null payload");
+                }
+                catch (Exception ex)
+                {
+                    fetchErrors.Add(
+                        $"{url}: {ex.GetType().Name}: {ex.Message}");
+                }
             }
-            catch (Exception ex)
+
+            if (payload == null)
             {
+                var errorMessage = string.Join(" | ", fetchErrors);
+
                 _logger.LogWarning(
-                    "ESPN injuries fetch failed: {Type}: {Message}",
-                    ex.GetType().Name, ex.Message);
+                    "ESPN injuries fetch failed on all {Count} endpoint(s): {Errors}",
+                    EspnInjuriesUrls.Length,
+                    errorMessage);
 
                 await _health.RecordFailureAsync(
                     ExternalSourceHealthService.EspnInjuries,
-                    $"{ex.GetType().Name}: {ex.Message}",
+                    errorMessage,
                     ct);
 
                 return new NhlInjurySyncResult
                 {
                     Success = false,
-                    Message = "ESPN fetch failed. Existing injury data was left untouched."
+                    Message =
+                        "ESPN fetch failed on all endpoints. " +
+                        "Existing injury data was left untouched."
                 };
             }
 
-            if (payload == null || payload.Teams.Count == 0)
+            if (payload.Teams.Count == 0)
             {
                 _logger.LogWarning("ESPN injuries payload was empty.");
 
